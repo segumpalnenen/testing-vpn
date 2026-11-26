@@ -1,0 +1,139 @@
+name: Build
+
+on:
+  repository_dispatch:
+    types: [build]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Commit SHA tunbolt-vpn (kosongkan = main terbaru)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout source (repo private)
+        uses: actions/checkout@v4
+        with:
+          repository: segumpalnenen/tunbolt-vpn
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          ref: ${{ github.event.client_payload.sha || github.event.inputs.sha || 'main' }}
+          submodules: recursive
+
+      - name: Info build
+        shell: bash
+        run: |
+          echo "Commit: $(git rev-parse --short HEAD)"
+          echo "Pesan: $(git log -1 --pretty=%s)"
+          echo "Dipicu oleh: ${{ github.event_name }}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27
+
+      - name: Fix gradlew permissions
+        run: chmod +x ./gradlew
+
+      - name: Pre-push check (fail fast)
+        shell: bash
+        run: python3 pre-push-check.py
+
+      - name: Build APK (release saja)
+        shell: bash
+        run: |
+          set -eo pipefail
+          ./gradlew --no-daemon --stacktrace clean assembleRelease 2>&1 | tee build.log
+
+      - name: Verifikasi isi APK (library native wajib lengkap)
+        shell: bash
+        run: |
+          set -eo pipefail
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Memeriksa $APK"
+          unzip -l "$APK" | grep -E "lib/[^ ]+\.so" | awk '{print $4}' | sort
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libtunbolt_tun2socks.so libtun2socks_badvpn.so libdnstt.so libopenvpn.so libhysteria.so libgojni.so; do
+              if ! unzip -l "$APK" | grep -q "lib/$abi/$lib"; then
+                echo "ERROR: lib/$abi/$lib TIDAK ADA di APK"
+                exit 1
+              fi
+            done
+          done
+          echo "Semua library native wajib ada di APK."
+
+      - name: Tampilkan ringkasan error
+        if: failure()
+        shell: bash
+        run: |
+          echo "===================== ERROR SUMMARY ======================"
+          grep -aE "^e: |^error:|FAILED$|FAILED |Caused by:|\* What went wrong|\* Exception is" build.log | head -40 || true
+          echo ""
+          echo "===================== LOG TAIL ======================"
+          tail -n 100 build.log || true
+
+      - name: Upload build log (saat gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Sign release APK dengan keystore resmi
+        shell: bash
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -e
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/tunbolt.keystore"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
+          UNSIGNED="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name "*.apk" | head -n 1)"
+          if [ -z "$UNSIGNED" ]; then echo "APK release tidak ditemukan"; exit 1; fi
+          "${BT}zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "${BT}apksigner" sign --ks "$RUNNER_TEMP/tunbolt.keystore" --ks-pass env:KS_PASS --ks-key-alias "$KEY_ALIAS" --key-pass env:KEY_PASS --out "build_${{ github.run_number }}.apk" "$RUNNER_TEMP/aligned.apk"
+          "${BT}apksigner" verify --print-certs "build_${{ github.run_number }}.apk" | head -n 5
+          rm -f "$RUNNER_TEMP/tunbolt.keystore"
+          ls -la *.apk
+
+      - name: Kompres APK ke ZIP terproteksi password (AES-256)
+        shell: bash
+        env:
+          ZIP_PW: ${{ secrets.ZIP }}
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+          7z a -tzip -mem=AES256 -p"$ZIP_PW" "build_${{ github.run_number }}.zip" "build_${{ github.run_number }}.apk" >/dev/null
+          ls -la *.zip
+
+      - name: Upload APK ke GitHub Release (latest)
+        uses: ncipollo/release-action@v1
+        with:
+          tag: latest
+          body: ""
+          artifacts: "build_${{ github.run_number }}.zip"
+          allowUpdates: true
+          replacesArtifacts: true
+          artifactErrorsFailBuild: true
+          token: ${{ secrets.GITHUB_TOKEN }}
