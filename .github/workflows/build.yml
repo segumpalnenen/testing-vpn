@@ -1,0 +1,104 @@
+name: Build
+
+on:
+  repository_dispatch:
+    types: [build]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Commit SHA tunbolt-vpn (kosongkan = main terbaru)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout source (repo private)
+        uses: actions/checkout@v4
+        with:
+          repository: segumpalnenen/tunbolt-vpn
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          ref: ${{ github.event.client_payload.sha || github.event.inputs.sha || 'main' }}
+
+      - name: Info build
+        shell: bash
+        run: |
+          echo "Commit: $(git rev-parse --short HEAD)"
+          echo "Pesan: $(git log -1 --pretty=%s)"
+          echo "Dipicu oleh: ${{ github.event_name }}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Fix gradlew permissions
+        run: chmod +x ./gradlew
+
+      - name: Pre-push check (fail fast)
+        shell: bash
+        run: python3 pre-push-check.py
+
+      - name: Build APK (debug + release unsigned)
+        shell: bash
+        run: |
+          set -eo pipefail
+          ./gradlew --no-daemon --stacktrace clean assembleDebug assembleRelease 2>&1 | tee build.log
+
+      - name: Tampilkan ringkasan error
+        if: failure()
+        shell: bash
+        run: |
+          echo "===================== ERROR SUMMARY ======================"
+          grep -aE "^e: |^error:|FAILED$|FAILED |Caused by:|\* What went wrong|\* Exception is" build.log | head -40 || true
+          echo ""
+          echo "===================== LOG TAIL ======================"
+          tail -n 100 build.log || true
+
+      - name: Upload build log (saat gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Copy APK dengan nama rapi
+        shell: bash
+        run: |
+          set -e
+          DBG="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name "*.apk" | head -n 1)"
+          REL="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name "*.apk" | head -n 1)"
+          if [ -z "$DBG" ] || [ -z "$REL" ]; then
+            echo "APK tidak lengkap: debug=$DBG release=$REL"
+            exit 1
+          fi
+          cp "$DBG" "tunbolt_${{ github.run_number }}_debug.apk"
+          cp "$REL" "tunbolt_${{ github.run_number }}_release-unsigned.apk"
+          ls -la *.apk
+
+      - name: Kompres APK ke ZIP
+        shell: bash
+        run: |
+          set -e
+          zip "build_${{ github.run_number }}.zip" tunbolt_${{ github.run_number }}_*.apk
+          ls -la *.zip
+
+      - name: Upload APK ke GitHub Release (latest)
+        uses: ncipollo/release-action@v1
+        with:
+          tag: latest
+          body: ""
+          artifacts: "build_${{ github.run_number }}.zip"
+          allowUpdates: true
+          replacesArtifacts: true
+          artifactErrorsFailBuild: true
+          token: ${{ secrets.GITHUB_TOKEN }}
